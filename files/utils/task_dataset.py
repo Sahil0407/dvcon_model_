@@ -1,322 +1,192 @@
-"""
-Task-Aware Dataset Loader for DVCon YOLOv8n (Batch-by-Task)
-─────────────────────────────────────────────────────────────
-Each image is assigned a SINGLE dominant task. Images are grouped by task
-during batching so that all images in a batch share the same task embedding.
+"""Load preferred-object manifests with mixed-task training and grouped evaluation."""
+from collections import defaultdict
+import json
+import math
+from pathlib import Path
+import random
 
-This ensures:
-  1. FiLM conditioning is consistent within each batch
-  2. The model learns: "given task X, detect objects relevant to X"
-  3. When no relevant objects exist → model learns to output "no object found"
-
-YOLO label format (each row in .txt):
-    task_id  cx  cy  w  h   (all normalized 0-1)
-"""
-
-import os
+from PIL import Image
 import torch
 from torch.utils.data import Dataset, DataLoader, Sampler
 from torchvision import transforms as T
-from PIL import Image
-from pathlib import Path
-from collections import defaultdict
-import random
 
-import sys
-sys.path.append(str(Path(__file__).resolve().parents[1]))
-from configs.task_config import TASK_NAMES, PATHS
-from utils.task_embeddings import load_task_embeddings
+from configs.task_config import TASK_NAMES, ROOT, DATASET_VERSION, PATHS
 
 
 class TaskAwareCOCODataset(Dataset):
-    """
-    Loads filtered COCO images + YOLO-format labels.
-    Returns (image_tensor, labels_tensor, task_id).
-
-    Each image has exactly ONE task_id (the dominant task).
-    Task embeddings are NOT stored per-sample — they are looked up by task_id
-    in the collate function, ensuring batch-level consistency.
-    """
-
-    def __init__(
-        self,
-        img_dir:         str,
-        lbl_dir:         str,
-        embeddings_path: str  = PATHS["task_embeddings"],
-        img_size:        int  = 640,
-        augment:         bool = False,
-    ):
-        self.img_dir   = Path(img_dir)
-        self.lbl_dir   = Path(lbl_dir)
-        self.img_size  = img_size
-        self.augment   = augment
-
-        # Load precomputed task embeddings [14, 384]
-        self.task_embs = load_task_embeddings(embeddings_path, device="cpu")
-
-        # Pair images with their label files and extract task_id
-        self.samples, self.task_to_indices = self._index_samples()
-
-        # Transforms
-        base = [
-            T.Resize((img_size, img_size)),
-            T.ToTensor(),
-            T.Normalize(mean=[0.485, 0.456, 0.406],
-                        std=[0.229, 0.224, 0.225]),
-        ]
-        aug = [
-            T.RandomHorizontalFlip(p=0.5),
-            T.ColorJitter(brightness=0.3, contrast=0.3,
-                          saturation=0.2, hue=0.05),
-        ] if augment else []
-
-        self.transform = T.Compose(aug + base)
-
-    def _index_samples(self):
-        """
-        Index all (image, label) pairs and group by task_id.
-        Also scans for negative example label files (*_neg_t{N}.txt)
-        which are empty label files signaling 'no object found' for that task.
-
-        Returns:
-            samples: list of (img_path, lbl_path, task_id)
-            task_to_indices: dict mapping task_id → list of sample indices
-        """
-        samples = []
-        task_to_indices = defaultdict(list)
-
-        # ── Scan for negative example label files ──────────────────────────────
-        # These have names like: {image_stem}_neg_t{task_id}.txt
-        # They reference the same image but signal 'no object found' for that task.
-        for lbl_path in sorted(self.lbl_dir.iterdir()):
-            if "_neg_t" not in lbl_path.stem:
-                continue
-            try:
-                parts = lbl_path.stem.rsplit("_neg_t", 1)
-                img_stem = parts[0]
-                task_id  = int(parts[1])
-            except (ValueError, IndexError):
-                continue
-
-            if not (0 <= task_id < len(TASK_NAMES)):
-                continue
-
-            # Find the corresponding image
-            img_path = self._find_image(img_stem)
-            if img_path is None:
-                continue
-
-            idx = len(samples)
-            samples.append((img_path, lbl_path, task_id))
-            task_to_indices[task_id].append(idx)
-
-        # ── Scan for positive example label files ──────────────────────────────
-        # Track which (image, label_path) pairs we've already indexed
-        indexed_pairs = {(str(s[0]), str(s[1])) for s in samples}
-
-        for img_path in sorted(self.img_dir.iterdir()):
-            if img_path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-                continue
-
-            lbl_path = self.lbl_dir / (img_path.stem + ".txt")
-            if not lbl_path.exists():
-                continue
-
-            # Skip if this exact (image, label) pair was already indexed
-            # (e.g., as a negative example). But don't skip the image entirely
-            # because it might have BOTH a positive and negative label.
-            if (str(img_path), str(lbl_path)) in indexed_pairs:
-                continue
-
-            task_id = self._extract_task_id_from_label(lbl_path)
-            if task_id is None:
-                continue
-
-            idx = len(samples)
-            samples.append((img_path, lbl_path, task_id))
-            task_to_indices[task_id].append(idx)
-
-        return samples, dict(task_to_indices)
-
-    def _find_image(self, stem: str):
-        """Find an image file by stem name (without extension)."""
-        for ext in [".jpg", ".jpeg", ".png"]:
-            path = self.img_dir / (stem + ext)
-            if path.exists():
-                return path
-        return None
-
-    def _extract_task_id_from_label(self, lbl_path):
-        """Extract the dominant task_id from a positive label file."""
-        with open(lbl_path) as f:
-            first_line = f.read().strip().splitlines()
-            if first_line and first_line[0].strip():
-                parts = first_line[0].strip().split()
-                if parts:
-                    return int(float(parts[0]))
-        return None
+    def __init__(self, manifest, img_size=640, augment=False, smoke=False):
+        self.manifest = Path(manifest)
+        payload = json.loads(self.manifest.read_text(encoding='utf-8'))
+        if payload['dataset_version'] != DATASET_VERSION or payload['task_names'] != TASK_NAMES:
+            raise ValueError('Dataset/task version mismatch; run prepare_dataset.py')
+        self.dataset_id = payload['dataset_id']
+        self.split = payload['split']
+        self.img_size, self.augment = img_size, augment
+        self.samples = payload['samples']
+        if smoke:
+            selected = []
+            for tid in range(len(TASK_NAMES)):
+                rows = [s for s in self.samples if s['task_id'] == tid]
+                selected.extend([s for s in rows if s['labels']][:2])
+                selected.extend([s for s in rows if not s['labels']][:1])
+            self.samples = selected
+        self.task_to_indices = defaultdict(list)
+        self.positive_indices = []
+        for idx, sample in enumerate(self.samples):
+            tid = sample['task_id']
+            if not 0 <= tid < len(TASK_NAMES):
+                raise ValueError('Invalid task ID in manifest')
+            labels = torch.tensor(sample['labels'], dtype=torch.float32).reshape(-1, 5)
+            if labels.numel() and (not torch.isfinite(labels).all() or (labels[:, 0] != tid).any()
+                    or (labels[:, 1:] < 0).any() or (labels[:, 1:] > 1).any() or (labels[:, 3:] <= 0).any()):
+                raise ValueError(f'Invalid labels for image {sample["image_id"]}, task {tid}')
+            self.task_to_indices[tid].append(idx)
+            if labels.numel():
+                self.positive_indices.append(idx)
+        if not self.samples:
+            raise ValueError('Empty dataset')
+        self.transform = T.Compose(([T.ColorJitter(0.3, 0.3, 0.2, 0.05)] if augment else []) +
+                                   [T.Resize((img_size, img_size)), T.ToTensor()])
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        img_path, lbl_path, task_id = self.samples[idx]
-
-        # ── Image ──────────────────────────────────────────────────────────────
-        image = Image.open(img_path).convert("RGB")
-        image = self.transform(image)  # [3, H, W]
-
-        # ── Labels ─────────────────────────────────────────────────────────────
-        labels = []
-        with open(lbl_path) as f:
-            for line in f.read().strip().splitlines():
-                parts = line.strip().split()
-                if len(parts) == 5:
-                    labels.append([float(v) for v in parts])
-
-        if labels:
-            labels = torch.tensor(labels, dtype=torch.float32)  # [N, 5]
-        else:
-            # Empty label file (negative example) — no bounding boxes
-            labels = torch.zeros(0, 5, dtype=torch.float32)
-
-        return image, labels, task_id
+        sample = self.samples[idx]
+        path = ROOT / sample['image']
+        with Image.open(path) as source:
+            image = source.convert('RGB')
+        if image.size != (sample['width'], sample['height']):
+            raise ValueError(f'Image dimensions disagree with annotations: {path}')
+        labels = torch.tensor(sample['labels'], dtype=torch.float32).reshape(-1, 5)
+        if self.augment and random.random() < 0.5:
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            labels[:, 1] = 1 - labels[:, 1]
+        return self.transform(image), labels, sample['task_id']
 
 
 class TaskGroupedBatchSampler(Sampler):
-    """
-    Custom sampler that groups images by task_id within each batch.
+    def __init__(self, task_to_indices, batch_size, drop_last=False, shuffle=True, seed=42):
+        if batch_size < 1:
+            raise ValueError('batch_size must be positive')
+        self.task_to_indices = {t: list(v) for t, v in task_to_indices.items()}
+        self.batch_size, self.drop_last = batch_size, drop_last
+        self.shuffle, self.seed, self.epoch = shuffle, seed, 0
 
-    Each batch contains images from ONE task. Tasks are cycled through
-    in round-robin order. Within each task, images are shuffled.
-
-    This ensures the FiLM conditioner receives a single, consistent
-    task embedding for all images in the batch.
-    """
-
-    def __init__(self, task_to_indices, batch_size, drop_last=True):
-        """
-        Parameters
-        ----------
-        task_to_indices : dict[int, list[int]]
-            Mapping from task_id to list of dataset indices.
-        batch_size : int
-            Number of images per batch.
-        drop_last : bool
-            Whether to drop the last incomplete batch.
-        """
-        self.task_to_indices = task_to_indices
-        self.batch_size      = batch_size
-        self.drop_last       = drop_last
-
-        # Shuffle indices within each task
-        for task_id in self.task_to_indices:
-            random.shuffle(self.task_to_indices[task_id])
-
-        # Build batches: round-robin through tasks
-        self.batches = self._build_batches()
-
-    def _build_batches(self):
-        batches = []
-        # Create iterators for each task
-        task_iters = {
-            tid: iter(indices)
-            for tid, indices in self.task_to_indices.items()
-        }
-        task_ids = list(task_iters.keys())
-
-        while task_ids:
-            exhausted = []
-            for tid in task_ids:
-                # Try to fill batch_size samples from this task
-                task_batch = []
-                for _ in range(self.batch_size):
-                    try:
-                        task_batch.append(next(task_iters[tid]))
-                    except StopIteration:
-                        break
-                if task_batch:
-                    batches.append(task_batch)
-                if len(task_batch) < self.batch_size:
-                    exhausted.append(tid)
-            # Remove exhausted tasks
-            task_ids = [t for t in task_ids if t not in exhausted]
-
-        return batches
+    def set_epoch(self, epoch):
+        self.epoch = epoch
 
     def __iter__(self):
-        return iter(self.batches)
+        rng = random.Random(self.seed + self.epoch)
+        batches = []
+        for tid in sorted(self.task_to_indices):
+            indices = self.task_to_indices[tid].copy()
+            if self.shuffle:
+                rng.shuffle(indices)
+            for offset in range(0, len(indices), self.batch_size):
+                batch = indices[offset:offset + self.batch_size]
+                if len(batch) == self.batch_size or not self.drop_last:
+                    batches.append(batch)
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
 
     def __len__(self):
-        return len(self.batches)
+        return sum(len(v) // self.batch_size if self.drop_last else math.ceil(len(v) / self.batch_size)
+                   for v in self.task_to_indices.values())
+
+
+class MixedTaskBatchSampler(Sampler):
+    """Visit every pair once, mixing tasks and spreading positives across batches.
+
+    One positive is reserved for each batch, including the final partial batch,
+    when there are enough positives. Otherwise as many distinct batches as
+    possible receive a positive; all remaining negative examples are retained.
+    In particular, batch size one necessarily leaves each negative on its own.
+    There is no oversampling, dropping, or change to task/positive frequencies.
+    """
+    def __init__(self, task_to_indices, positive_indices, batch_size, shuffle=True, seed=42):
+        if batch_size < 1:
+            raise ValueError('batch_size must be positive')
+        indices = [index for task in sorted(task_to_indices) for index in task_to_indices[task]]
+        if len(set(indices)) != len(indices):
+            raise ValueError('Dataset indices must occur exactly once across tasks')
+        positives = list(positive_indices)
+        if len(set(positives)) != len(positives) or not set(positives).issubset(indices):
+            raise ValueError('Positive indices must be unique dataset indices')
+        positive_set = set(positives)
+        self.positive_indices = positives
+        self.negative_indices = [index for index in indices if index not in positive_set]
+        self.size, self.batch_size = len(indices), batch_size
+        self.shuffle, self.seed, self.epoch = shuffle, seed, 0
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return math.ceil(self.size / self.batch_size)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        positives = self.positive_indices.copy()
+        negatives = self.negative_indices.copy()
+        if self.shuffle:
+            rng.shuffle(positives)
+            rng.shuffle(negatives)
+        batches = [[] for _ in range(len(self))]
+        batch_order = list(range(len(batches)))
+        if self.shuffle:
+            rng.shuffle(batch_order)
+        reserved = min(len(positives), len(batches))
+        for index, batch_index in zip(positives[:reserved], batch_order):
+            batches[batch_index].append(index)
+        remaining = positives[reserved:] + negatives
+        if self.shuffle:
+            rng.shuffle(remaining)
+        offset = 0
+        for batch_index, batch in enumerate(batches):
+            capacity = min(self.batch_size, self.size - batch_index * self.batch_size)
+            needed = capacity - len(batch)
+            batch.extend(remaining[offset:offset + needed])
+            offset += needed
+            if self.shuffle:
+                rng.shuffle(batch)
+        return iter(batches)
 
 
 def collate_fn(batch):
-    """
-    Custom collate for batch-by-task loading.
-
-    All images in the batch share the same task_id, so we look up
-    the task embedding ONCE for the entire batch.
-
-    Returns:
-        images    : [B, 3, H, W]
-        labels    : list of [N_i, 5] tensors  (variable length — YOLO expects this)
-        task_embs : [B, 384]  — all rows are identical (same task)
-        task_id   : int       — the task index for this batch
-    """
-    images, labels_list, task_ids = zip(*batch)
-
-    images    = torch.stack(images, 0)
-    task_id   = task_ids[0]  # All same in a batch
-
-    return images, list(labels_list), task_id
+    images, labels, tids = zip(*batch)
+    if len(set(tids)) != 1:
+        raise ValueError('Batch contains multiple tasks')
+    return torch.stack(images), list(labels), tids[0]
 
 
-def build_dataloaders(
-    train_img_dir:    str,
-    train_lbl_dir:    str,
-    val_img_dir:      str,
-    val_lbl_dir:      str,
-    embeddings_path:  str,
-    batch_size:       int = 16,
-    num_workers:      int = 4,
-    img_size:         int = 640,
-):
-    train_ds = TaskAwareCOCODataset(
-        train_img_dir, train_lbl_dir,
-        embeddings_path, img_size, augment=True
-    )
-    val_ds = TaskAwareCOCODataset(
-        val_img_dir, val_lbl_dir,
-        embeddings_path, img_size, augment=False
-    )
+def collate_mixed_fn(batch):
+    """Keep each image's task ID aligned with its own detection targets."""
+    images, labels, tids = zip(*batch)
+    for targets, tid in zip(labels, tids):
+        if targets.numel() and (targets[:, 0] != tid).any():
+            raise ValueError('Detection labels disagree with the image task ID')
+    return torch.stack(images), list(labels), torch.tensor(tids, dtype=torch.long)
 
-    # Grouped sampler for training (batch-by-task)
-    train_sampler = TaskGroupedBatchSampler(
-        train_ds.task_to_indices,
-        batch_size=batch_size,
-        drop_last=True,
-    )
 
-    # For validation, use standard sequential batching
-    # (but still grouped by task for consistent FiLM conditioning)
-    val_sampler = TaskGroupedBatchSampler(
-        val_ds.task_to_indices,
-        batch_size=batch_size,
-        drop_last=False,
-    )
+def seed_worker(worker_id):
+    random.seed(torch.initial_seed() % 2**32)
 
-    train_loader = DataLoader(
-        train_ds, batch_sampler=train_sampler,
-        num_workers=num_workers, collate_fn=collate_fn, pin_memory=True,
-    )
-    val_loader = DataLoader(
-        val_ds, batch_sampler=val_sampler,
-        num_workers=num_workers, collate_fn=collate_fn, pin_memory=True,
-    )
 
-    print(f"📦 Train: {len(train_ds)} images | Val: {len(val_ds)} images")
-    print(f"   Train batches: {len(train_sampler)} | Val batches: {len(val_sampler)}")
-    print(f"   Tasks with images: {len(train_ds.task_to_indices)}")
+def make_loader(split, batch_size=8, workers=4, img_size=640, smoke=False, seed=42, prepared=PATHS['prepared']):
+    dataset = TaskAwareCOCODataset(Path(prepared) / f'{split}.json', img_size, split == 'train', smoke)
+    if split == 'train':
+        sampler = MixedTaskBatchSampler(dataset.task_to_indices, dataset.positive_indices, batch_size, seed=seed)
+        collate = collate_mixed_fn
+    else:
+        sampler = TaskGroupedBatchSampler(dataset.task_to_indices, batch_size, shuffle=False, seed=seed)
+        collate = collate_fn
+    generator = torch.Generator().manual_seed(seed)
+    return DataLoader(dataset, batch_sampler=sampler, num_workers=workers, collate_fn=collate,
+                      worker_init_fn=seed_worker, generator=generator, pin_memory=torch.cuda.is_available(),
+                      persistent_workers=workers > 0)
 
-    return train_loader, val_loader
+
+def build_dataloaders(batch_size=8, num_workers=4, img_size=640, smoke=False, seed=42):
+    return tuple(make_loader(split, batch_size, num_workers, img_size, smoke, seed) for split in ('train', 'val'))

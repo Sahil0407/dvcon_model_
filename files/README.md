@@ -1,168 +1,128 @@
-# DVCon Task-Aware YOLOv8n with FiLM Injection (Batch-by-Task)
+# Run inference with your own image
 
-Object detection conditioned on **14 task embeddings** injected into YOLOv8 Nano's neck
-via Feature-wise Linear Modulation (FiLM).
+Extract the entire ZIP and open a terminal in files/ (the folder containing inference.py).
+Use a Python environment with pip. Run these commands, replacing the image path with your own.
 
----
+    python -m pip install -r requirements.txt
+    python inference.py --image "your_image.jpg" --checkpoint best.pt --task_id 3
 
-## Architecture
+Task 3 means "get potatoes out of fire". Choose a task from the table below or replace --task_id 3 with --all_tasks.
+Look in inference_out/ for the annotated image and JSON. A task may return no detections.
+Use --img-size 256 to override the default input size.
 
-```
-Task Description (text)
-        │
-   [Sentence-BERT]          ← all-MiniLM-L6-v2 (384-dim, ~22M params)
-        │
-  Task Embedding [1, 384]
-        │
-   ┌────▼──────────────────────────────────────┐
-   │         FiLM Injection (3 points)         │
-   │  γ(e) × feature_map + β(e)               │
-   │  Layer 15 → P3 (64ch)   hidden=64        │
-   │  Layer 18 → P4 (128ch)  hidden=128       │
-   │  Layer 21 → P5 (256ch)  hidden=128       │
-   └───────────────────────────────────────────┘
-        │
-  [YOLOv8n Detection Head]
-        │
-  Bounding Boxes + Task Class
-```
+best.pt is the trained software detector and contains its own learned FiLM parameters and task embeddings.
+The standalone data/task_embeddings_14.pt and pretrained yolov8n.pt are included for reuse.
+No dataset or FPGA is required for inference. The training notes below assume separate training data.
 
-### Why P3/P4/P5?
+﻿# DVCon: task-conditioned preferred-object detection
 
-P3 (stride 8), P4 (stride 16), and P5 (stride 32) are the **neck outputs** that feed
-directly into the detection head. Research (YOLO-World, GLIP) confirms this is the
-optimal fusion point for task conditioning:
-- Neck features are already multi-scale — conditioning here modulates ALL scales
-- Backbone features are generic (task-agnostic) — better left intact
-- Head-only conditioning lacks spatial context to guide detection
+Train a fresh model with `python train.py`. This entry point follows the reference script's initialize / load / train / save organization; implementation lives in `train_engine.py`.
 
----
+## Preserved training phases
 
-## Batch-by-Task Design
+| Epochs | Parameters updated |
+|---|---|
+| 1-20 | FiLM only; entire pretrained detector frozen |
+| 21-50 | FiLM + neck (layers 10-21); backbone and detection head frozen |
+| 51-100 | FiLM + backbone + neck + detection head |
 
-Each image is assigned a **single dominant task** (the task whose relevant objects
-are most frequent in the image). During training, images are **grouped by task**
-so each batch contains images from the same task.
+FiLM hooks remain at **15 / 18 / 21**, with **64 / 128 / 256** channels. The fixed DFL projection never trains. BatchNorm running statistics remain fixed throughout; affine parameters follow their phase. This avoids changing the function of frozen layers and avoids a training/inference normalization mismatch with small batches.
 
-**Benefits:**
-1. FiLM conditioning is consistent within each batch
-2. Model learns: "given task X, detect objects relevant to X"
-3. When no relevant objects exist → model learns to output **"no object found"**
-4. Negative examples (empty label files) explicitly train the no-object-found behavior
+Early stopping monitors validation mAP50:95 only in the full phase, with patience 20 and at least 20 full epochs. With an improvement at epoch 51 and none afterward, stopping occurs at epoch 71. Use `--no-early-stopping` to finish all requested epochs. Production runs require at least 70 epochs so every phase can execute.
 
----
+## What the model predicts
 
-## Quick Start
+There are **14 task inputs and one conditional detection class**: preferred object for the supplied task. The pretrained YOLOv8n classifier's 80 logits are reduced by a maximum at each anchor, retaining all pretrained convolutional features and box regression. With identity FiLM, the initial confidence is exactly the maximum ordinary pretrained category confidence. Training then learns task-conditioned preference from the official annotations; there is no hand-written task-to-category mapping and no confidence boost.
 
-### 1. Install
-```bash
-pip install -r requirements.txt
-```
+This matters for the FiLM-only phase: it conditions an existing detector instead of trying to use a newly randomized frozen task head. Task names resolve to stored 384-dimensional MiniLM embeddings; the language encoder is not run for each image. Each image receives its own task embedding. All three detector scales execute; this implementation does not skip layers or claim sparse FPGA acceleration.
 
-### 2. Download COCO 2017
-```bash
-mkdir -p data/coco/images data/coco/annotations
+The 80 internal category channels are initialization features, not supervised category identities after fine-tuning. Outputs identify the selected object by its bounding box and requested task. They do not promise a reliable COCO category name or arbitrary open-ended language understanding.
 
-# Images
-wget -P data/coco/images http://images.cocodataset.org/zips/train2017.zip
-wget -P data/coco/images http://images.cocodataset.org/zips/val2017.zip
+## Task order (unchanged)
 
-# Annotations
-wget -P data/coco/annotations \
-  http://images.cocodataset.org/annotations/annotations_trainval2017.zip
+| CLI ID | Reference ID | Task |
+|---|---|---|
+| 0 | 1 | step on something |
+| 1 | 2 | sit comfortably |
+| 2 | 3 | place flowers |
+| 3 | 4 | get potatoes out of fire |
+| 4 | 5 | water plant |
+| 5 | 6 | get lemon out of tea |
+| 6 | 7 | dig hole |
+| 7 | 8 | open bottle of beer |
+| 8 | 9 | open parcel |
+| 9 | 10 | serve wine |
+| 10 | 11 | pour sugar |
+| 11 | 12 | smear butter |
+| 12 | 13 | extinguish fire |
+| 13 | 14 | pound carpet |
 
-# Extract
-unzip data/coco/images/train2017.zip   -d data/coco/images/
-unzip data/coco/images/val2017.zip     -d data/coco/images/
-unzip data/coco/annotations/annotations_trainval2017.zip -d data/coco/
-```
+## Data and evaluation
 
-### 3. Prepare Dataset
-```bash
+The [authors' annotations](https://github.com/coco-tasks/dataset), pinned to commit `00d48feea999f109901fa74e5d4554f2fce9455a`, supervise preferred instances (`category_id=1`). `COCO_category_id` is not a task selection rule. Nonpreferred objects and empty task/image pairs remain background. Data inspection checked 63,000 pairs, 28 source hashes, and 39,809 unique image file structures/dimensions; see `runs/diagnostics/ps_data_audit.json`.
+
+| Split | Task/image pairs | Unique images |
+|---|---:|---:|
+| Train | 45,430 | 27,294 |
+| Validation | 4,970 | 3,010 |
+| Official test | 12,600 | 9,505 |
+
+Splits are disjoint by image ID across every task. Training now mixes tasks and distributes positive pairs across batches, visits every pair once per epoch, and retains every negative pair. Validation/test keep the original distribution. RGB square resizing, normalization to [0,1], horizontal box-aware flipping and color jitter remain unchanged.
+
+The existing annotations, manifests and embeddings can be reused. On a new machine with the COCO images available:
+
+```powershell
+python -m pip install -r requirements.txt
+python download_coco_tasks.py
 python prepare_dataset.py
-```
-Filters COCO by task-relevant categories → assigns single dominant task per image.
-Generates negative examples for "no object found" training.
-
-⚠️ Tasks 3, 6, 12, 13 need custom images (fire/dig/extinguish/carpet).
-
-### 4. Generate Task Embeddings (once)
-```bash
-python utils/task_embeddings.py
-```
-Saves `data/task_embeddings.pt` — 14 × 384 tensor.
-
-### 5. Train
-```bash
+python -m utils.task_embeddings
 python train.py
-
-# Resume from checkpoint
-python train.py --resume runs/run_YYYYMMDD_HHMMSS/checkpoints/checkpoint_epoch0010.pt
 ```
 
-### 6. Inference
-```bash
-# Single task (by name)
-python inference.py \
-  --image test.jpg \
-  --checkpoint runs/.../best.pt \
-  --task "open bottle of beer"
+Defaults: 100 epochs, 640 pixels, batch 8, four workers, gradient accumulation 4, CUDA when available. To reduce memory use: `python train.py --batch-size 4 --workers 2`. Loss and accumulated gradients are averaged by the actual image count. Nonfinite losses/gradients stop training.
 
-# By task ID
-python inference.py --image test.jpg --checkpoint best.pt --task_id 7
+## Checkpoints and readable progress
 
-# All 14 tasks at once
-python inference.py --image test.jpg --checkpoint best.pt --all_tasks
+New runs use `runs/run_YYYYMMDD_HHMMSS` (smoke tests use `runs/smoke_*`). Each epoch saves `last.pt`, `metrics.jsonl`, `metrics.csv`, and `task_metrics.csv`. The CSVs expose precision, recall, F1, task mAP and losses without navigating nested JSON. Selection checkpoints are:
 
-# Arbitrary text (not in predefined 14 tasks)
-python inference.py --image test.jpg --checkpoint best.pt --task "pick up the red cup"
+- `best.pt`: best validation mAP50:95 over all epochs.
+- `best_full.pt`: best validation mAP50:95 in the full phase.
+- `best_loss.pt`: lowest validation loss, for diagnosis.
+- `best_confidence.pt`: best validation F1 at confidence 0.5.
+- `checkpoints/epoch_NNNN.pt`: every ten epochs.
+
+Checkpoints include architecture, task embeddings/order, optimizer, selection state and RNG state. Format-3 fourteen-logit checkpoints remain loadable for inference; they cannot resume the new format-4 training recipe. **Start fresh for this repair.** Existing runs and prediction artifacts are retained.
+
+```powershell
+python train.py --resume runs/run_YYYYMMDD_HHMMSS/last.pt
 ```
 
----
+Resume with the original epochs, image/batch size, accumulation, seed and early-stopping settings. Ctrl+C saves after the current training update (or after validation if it is in progress). An interrupted epoch restarts from its beginning; exact batch replay is not promised.
 
-## 3-Phase Training Strategy
+## Most appropriate object
 
-| Phase | Epochs | Trainable | LR |
-|-------|--------|-----------|-----|
-| 1 | 1–10 | FiLM layers only | 1e-3 |
-| 2 | 11–50 | YOLOv8n Neck + FiLM | 5e-4 |
-| 3 | 51–100 | All layers + FiLM | 1e-4 |
+```powershell
+python inference.py --image IMAGE.jpg --checkpoint runs/run_YYYYMMDD_HHMMSS/best.pt --task "sit comfortably"
+python inference.py --image IMAGE.jpg --checkpoint runs/run_YYYYMMDD_HHMMSS/best.pt --task "serve wine" --top-k 0
+python inference.py --image IMAGE.jpg --checkpoint runs/run_YYYYMMDD_HHMMSS/best.pt --all_tasks
+```
 
----
+Default output is the highest-confidence surviving candidate for the task; `--top-k 0` shows all candidates for diagnosis. Empty output is permitted. JSON contains the best box, original-image coordinates, score, reference task ID and checkpoint identity. Scores are detection confidence, not calibrated success probabilities. Smoke checkpoint use prints a warning and is recorded in JSON. The 14-pass `--all_tasks` mode and host forward/NMS timing are not single-task FPGA latency measurements.
 
-## FiLM Hidden Dimensions (Scaled to Feature Channels)
+```powershell
+python evaluate.py --checkpoint runs/run_YYYYMMDD_HHMMSS/best.pt --split val
+python evaluate.py --checkpoint runs/run_YYYYMMDD_HHMMSS/best.pt --split test
+```
 
-| Neck Layer | Index | Channels | FiLM Hidden | Rationale |
-|------------|-------|----------|-------------|-----------|
-| P3 (small) | 15 | 64 | 64 | Small objects need precise, lightweight modulation |
-| P4 (medium) | 18 | 128 | 128 | Balanced capacity for medium objects |
-| P5 (large) | 21 | 256 | 128 | Capped to prevent overfitting on small dataset |
+Select the checkpoint on validation, then use the official test once for final evaluation. Metrics include mAP50:95, per-task precision/recall/F1 sweeps, top-1 success at IoU 0.5, and abstention on negative pairs. Pretrained COCO2017 imagery can overlap COCO-Tasks2014 test imagery, so this is not a strict reproduction of the paper's detector-pretraining protocol.
 
----
+## Verification and contest boundary
 
-## 14 Tasks → COCO Coverage
+```powershell
+python -m unittest test_inference test_model_contract test_dataset_contract -v
+python smoke_verify.py
+python overfit_check.py
+```
 
-| Task | COCO Coverage | Custom Data Needed? |
-|------|--------------|---------------------|
-| step on something | Partial (person) | No |
-| sit comfortably | ✅ person+chair+couch | No |
-| place flowers | ✅ person+plant+vase | No |
-| get potatoes out of fire | ❌ person only | **Yes** |
-| water plant | ✅ person+potted plant | No |
-| get lemon out of tea | ✅ person+cup | No |
-| dig hole | ❌ person only | **Yes** |
-| open bottle of beer | ✅ person+bottle | No |
-| open parcel | Partial (person) | No |
-| serve wine | ✅ person+wine glass | No |
-| pour sugar | ✅ person+bowl+spoon | No |
-| smear butter | ✅ person+knife | No |
-| extinguish fire | ❌ person only | **Yes** |
-| pound carpet | ❌ person only | **Yes** |
+Smoke tests verify execution; tiny-set overfitting tests learnability. Neither establishes unseen-image accuracy. The next full run must improve held-out per-task recall and selection quality; a code repair cannot guarantee an accuracy target.
 
----
-
-## References
-- FiLM: Perez et al., 2018 — https://arxiv.org/abs/1709.07871
-- YOLO-World: Cheng et al., 2024 — https://arxiv.org/abs/2401.17270
-- YOLOv8: Ultralytics — https://github.com/ultralytics/ultralytics
-- Sentence-BERT — https://www.sbert.net/

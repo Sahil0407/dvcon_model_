@@ -1,3 +1,6 @@
+format: custom_task_manifest_not_ultralytics_yolo_labels
+dataset_version: coco_tasks_cvpr2019_preferred_v1
+nc: 14
 names:
   0: step on something
   1: sit comfortably
@@ -13,7 +16,6 @@ names:
   11: smear butter
   12: extinguish fire
   13: pound carpet
-nc: 14
-path: /home/vishwajitsarnobat/Workspace/dvcon_model_/files
-train: /home/vishwajitsarnobat/Workspace/dvcon_model_/files/data/filtered/train/images
-val: /home/vishwajitsarnobat/Workspace/dvcon_model_/files/data/filtered/val/images
+train_manifest: data/coco_tasks_prepared/train.json
+val_manifest: data/coco_tasks_prepared/val.json
+test_manifest: data/coco_tasks_prepared/test.json
